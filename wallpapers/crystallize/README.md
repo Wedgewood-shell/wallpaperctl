@@ -25,7 +25,7 @@ the binary (SIL Open Font License 1.1, see `assets/OFL.txt`).
 Requires GCC 15+ or another C23 compiler with `#embed`, `make`, `pkg-config`,
 `wayland-scanner`, Wayland client and EGL libraries, `wayland-protocols`
 (including fractional scale v1), EGL 1.5, OpenGL ES 3, FreeType (built with
-Brotli, for WOFF2), libpng, and PipeWire (for live kick detection).
+Brotli, for WOFF2), and libpng.
 
 ```sh
 make
@@ -54,8 +54,7 @@ guaranteed.
 Crystallize eases into a quieter layout: the enlarged gem is cropped into the
 lower-right corner, and the three rings flatten into slow, screen-plane
 orbits. The smaller crystals, orbiting dots, and background stars stay visible
-and move more slowly with the glow. Lightning and live audio reactions are
-muted. Returning to Normal mode reverses the transition without jumping.
+and move more slowly with the glow. Lightning is muted. Returning to Normal mode reverses the transition without jumping.
 
 ```sh
 ./wallpaperctl lock
@@ -90,9 +89,11 @@ when you resume.
   render and a checksum, alternating 1920×1080 and 1920×1200 grids. It excludes
   GL uploads, presentation, and the compositor.
 
-Crystallize uses its own PipeWire kick detector rather than Wallpaper Engine's
-audio listener. Not ported: drag to rotate, click to strike, zoom, and the
-original's automatic cell-size increase on slow machines.
+The live wallpaper does not react to audio: lightning strikes follow the
+original's timer. Music reactions (kicks, drops, melody) come from the offline
+analysis of the [music module](modules/music/README.md). Not ported:
+Wallpaper Engine's audio listener, drag to rotate, click to strike, zoom, and
+the original's automatic cell-size increase on slow machines.
 
 ## Modules
 

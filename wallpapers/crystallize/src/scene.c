@@ -893,16 +893,6 @@ static void queue_kicks(struct sim *s, const float *kicks, int n)
     }
 }
 
-void sim_audio(struct sim *s, bool active, float bass, const float *kicks, int n)
-{
-    s->music = active;
-    s->pitch_orbits = false;
-    /* Live input has no look-ahead: treat it as a steady groove. */
-    s->m = (struct music){.energy = 0.55f + 0.45f * (bass > 1 ? 1 : bass), .drive = 1, .intensity = 1};
-    if (active && bass > s->audio_bass) s->audio_bass = bass > 1 ? 1 : bass;
-    queue_kicks(s, kicks, n);
-}
-
 void sim_music(struct sim *s, const struct music *m, const float *kicks, int nkicks,
                const float *hats, int nhats, int drops, int lifts)
 {

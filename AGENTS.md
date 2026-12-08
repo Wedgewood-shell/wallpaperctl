@@ -24,7 +24,8 @@ Dynamic Wayland wallpapers (Crystallize), their control CLI (`wallpaperctl`), an
 - `wallpaper-governor`: pauses the wallpaper while the system is busy and holds the laptop
   panel's output at zero brightness. Its pauses are separate from the user's `pause`.
 - `wallpapers/crystallize/`: the wallpaper. It renders only on frame callbacks; while nothing
-  animates, the simulation and PipeWire capture stop.
+  animates, the simulation stops. The live wallpaper does not react to audio; music
+  reactions come only from the offline music module's analysis (`sim_music`).
 
 ## Build and check
 

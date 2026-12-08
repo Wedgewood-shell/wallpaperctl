@@ -1,4 +1,3 @@
-#include "kick.h"
 #include "scene.h"
 
 #include <assert.h>
@@ -80,77 +79,18 @@ static void long_run(void)
 }
 
 
-/* ---- kick detection on synthetic music ---- */
-
-static double clock_s;
-static int nkicks;
-static double kick_time[64];
-static float kick_strength[64];
-
-static void record(void *user, float strength)
-{
-    (void)user;
-    if (nkicks < 64) { kick_time[nkicks] = clock_s; kick_strength[nkicks++] = strength; }
-}
-
-static double noise(void)
-{
-    static unsigned x = 12345;
-    x = x * 1103515245u + 12345u;
-    return ((x >> 8) & 0xffff) / 32768.0 - 1;
-}
-
-static void kicks_on_synthetic_track(void)
-{
-    const double rate = 48000;
-    /* 120 BPM kicks; the fourth and seventh are soft. Over a sustained 55 Hz
-     * bass line and loud broadband hats every 1/8 note. */
-    const double onsets[] = {0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0};
-    const double amp[] = {0.8, 0.8, 0.8, 0.3, 0.8, 0.8, 0.3, 0.8};
-    const int n = 8;
-    struct kick_detector k;
-    kick_init(&k, rate);
-    float block[48 * 2];
-    nkicks = 0;
-    for (int frame = 0; frame < (int)(4.6 * rate);) {
-        for (int i = 0; i < 48; ++i, ++frame) {
-            double t = frame / rate, x = 0.12 * sin(2 * 3.14159265 * 55 * t);
-            for (int j = 0; j < n; ++j) {
-                double u = t - onsets[j];
-                if (u >= 0 && u < 0.4)
-                    x += amp[j] * exp(-u / 0.08) * sin(2 * 3.14159265 * (50 * u + 100 * 0.04 * (1 - exp(-u / 0.04))));
-            }
-            double h = fmod(t, 0.25);
-            if (h < 0.03) x += 0.3 * exp(-h / 0.008) * noise();
-            block[i * 2] = block[i * 2 + 1] = (float)x;
-        }
-        clock_s = frame / rate;
-        kick_feed(&k, block, 48, 2, record, NULL);
-    }
-    /* The bass line entering from silence is itself a bass onset. */
-    assert(nkicks == n + 1 && kick_time[0] < 0.1);
-    for (int j = 0; j < n; ++j) {
-        double t = kick_time[j + 1];
-        float st = kick_strength[j + 1];
-        assert(t >= onsets[j] && t < onsets[j] + 0.045);
-        assert(amp[j] > 0.5 ? st >= STRONG_KICK : st < STRONG_KICK);
-    }
-    printf("synthetic track: %d/%d kicks, detection delay (ms):", nkicks - 1, n);
-    for (int j = 0; j < n; ++j) printf(" %.0f", (kick_time[j + 1] - onsets[j]) * 1000);
-    puts(" ms");
-
-    float zeros[960] = {0};
-    kick_init(&k, rate);
-    nkicks = 0;
-    for (int i = 0; i < 100; ++i) kick_feed(&k, zeros, 480, 2, record, NULL);
-    assert(nkicks == 0 && !k.audible && k.level == 0);
-}
-
 static int strike_count(const struct sim *s)
 {
     int n = 0;
     for (int k = 0; k < s->nbolts; ++k) n += s->bolts[k].nstrokes != 0;
     return n;
+}
+
+/* Music playing at a steady groove, with these kicks since the last step. */
+static void groove(struct sim *s, float bass, const float *kicks, int n)
+{
+    struct music m = {.energy = 0.55f + 0.45f * bass, .drive = 1, .intensity = 1};
+    sim_music(s, &m, kicks, n, NULL, 0, 0, 0);
 }
 
 static void kicks_drive_lightning(void)
@@ -160,30 +100,30 @@ static void kicks_drive_lightning(void)
     sim_init(&a, &cfg, 9);
     /* With music playing and no kicks, the timed strikes pause. */
     for (int i = 0; i < 20 * 60; ++i) {
-        sim_audio(&a, true, 0.2f, NULL, 0);
+        groove(&a, 0.2f, NULL, 0);
         sim_step(&a, 1 / 60.0);
         assert(strike_count(&a) == 0);
     }
     /* A strong kick strikes at full power; a second within 0.35 s only arcs. */
     float strong = 1, weak = 0.3f;
     int before = a.nbolts;
-    sim_audio(&a, true, 1, &strong, 1);
+    groove(&a, 1, &strong, 1);
     sim_step(&a, 1 / 60.0);
     assert(strike_count(&a) == 1);
     for (int k = 0; k < a.nbolts; ++k)
         if (a.bolts[k].nstrokes) assert(a.bolts[k].power == 1 && a.bolts[k].light > 1.8f);
-    sim_audio(&a, true, 1, &strong, 1);
+    groove(&a, 1, &strong, 1);
     sim_step(&a, 1 / 60.0);
     assert(strike_count(&a) == 1 && a.nbolts > before);
     /* Weak kicks add arcs, never strikes; strikes scale with kick strength. */
-    for (int i = 0; i < 60; ++i) { sim_audio(&a, true, 0.3f, NULL, 0); sim_step(&a, 1 / 60.0); }
+    for (int i = 0; i < 60; ++i) { groove(&a, 0.3f, NULL, 0); sim_step(&a, 1 / 60.0); }
     assert(strike_count(&a) == 0);
     before = a.nbolts;
-    sim_audio(&a, true, 0.3f, &weak, 1);
+    groove(&a, 0.3f, &weak, 1);
     sim_step(&a, 1 / 60.0);
     assert(strike_count(&a) == 0 && a.nbolts > before);
     float soft = STRONG_KICK;
-    sim_audio(&a, true, 0.6f, &soft, 1);
+    groove(&a, 0.6f, &soft, 1);
     sim_step(&a, 1 / 60.0);
     for (int k = 0; k < a.nbolts; ++k)
         if (a.bolts[k].nstrokes) assert(a.bolts[k].power < 0.6f);
@@ -533,7 +473,6 @@ int main(void)
     check_layout(8192, 2);
     same_frames();
     long_run();
-    kicks_on_synthetic_track();
     kicks_drive_lightning();
     rings_build_stop_restart();
     supernova();

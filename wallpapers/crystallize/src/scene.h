@@ -181,16 +181,14 @@ void sim_set_lock(struct sim *s, bool locked);
 /* Jumps to Lock mode without animating (nobody is watching, e.g. the lid is closed). */
 void sim_snap_lock(struct sim *s);
 
-/* Kicks at or above this strength (relative to the loudest recent kick) strike;
- * weaker kicks spawn arcs. */
+/* Kicks at or above this strength strike; weaker kicks spawn arcs. */
 #define STRONG_KICK 0.65f
-/* Music input for the next step. While music is active, the timed strikes
- * pause and strikes land on strong kicks, scaled by their strength. */
-void sim_audio(struct sim *s, bool active, float bass, const float *kicks, int n);
 
 /* Offline-analyzed music for the next step: continuous curves plus the kicks
  * (strengths), drops and beat entries ("lifts") since the previous step.
- * Speed, heat, zoom, glow, glimmer and lightning all follow it. */
+ * Speed, heat, zoom, glow, glimmer and lightning all follow it. While music
+ * plays, the timed strikes pause and strikes land on strong kicks, scaled by
+ * their strength. */
 void sim_music(struct sim *s, const struct music *m, const float *kicks, int nkicks,
                const float *hats, int nhats, int drops, int lifts);
 /* The build-up has cut out: everything holds its breath until the drop. */

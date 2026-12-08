@@ -9,8 +9,8 @@ assets, tests, and optional modules under `wallpapers/`.
 | ↳ [Music module](wallpapers/crystallize/modules/music/README.md) | `make music` | `build/crystal-analyze`, `build/crystallize-music` |
 
 Run commands from this directory. `make check` tests the base wallpaper;
-`make check-music` tests the optional video path. The base build keeps live
-PipeWire kick detection, but needs no song-analysis dependencies or models.
+`make check-music` tests the optional video path. The base build doesn't react
+to audio and needs no song-analysis dependencies or models.
 
 ## Set and control the wallpaper
 
@@ -28,7 +28,7 @@ make
 | `./wallpaperctl list` | List available wallpapers and flag any that aren't built. |
 | `./wallpaperctl set NAME [OPTIONS]` | Start the named wallpaper and replace the one previously started by `wallpaperctl` on this Wayland display. |
 | `./wallpaperctl pause` | Freeze the animation, leaving the last frame visible. Display changes are still handled. |
-| `./wallpaperctl resume` | Continue from the frozen frame without catching up on elapsed time or replaying kicks detected while paused. |
+| `./wallpaperctl resume` | Continue from the frozen frame without catching up on elapsed time. |
 | `./wallpaperctl toggle` | Switch between paused and running. |
 | `./wallpaperctl lock` / `./wallpaperctl unlock` | Switch a supported wallpaper between its visual Lock and Normal modes. This does not lock the session. |
 | `./wallpaperctl lock-now` | Switch to Lock mode at once, without the animation (for example, when locking as the lid closes). |
@@ -38,11 +38,11 @@ make
 | `./wallpaperctl stop` | Stop the managed wallpaper and remove it from the desktop. |
 
 Crystallize uses all outputs by default. Options after the wallpaper name go
-straight to its binary. For example, run it on one output without live audio:
+straight to its binary. For example, run it on one output only:
 
 ```sh
 niri msg outputs
-./wallpaperctl set crystallize --output eDP-1 --no-audio
+./wallpaperctl set crystallize --output eDP-1
 ```
 
 The CLI does **not** manage wallpaper instances launched separately. If one
@@ -58,7 +58,7 @@ standalone launch and preview.
 ## Pause when it isn't worth animating
 
 While nothing animates (paused, automatically paused, or every output held), Crystallize stops
-its simulation and audio capture too.
+its simulation too.
 
 - **Hidden by a window.** With the [niri fork](https://github.com/Wedgewood-shell/desktop)'s
   `idle-when-hidden` layer rule, niri sends the wallpaper no frames while nothing of it is

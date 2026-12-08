@@ -1,4 +1,3 @@
-#include "audio.h"
 #include "graphics.h"
 #include "wallpaper_control.h"
 #ifdef CRYSTALLIZE_WITH_MUSIC
@@ -54,11 +53,10 @@ struct app {
     struct wl_list outputs;
     struct graphics gfx;
     struct sim *sim;
-    struct audio *audio;
     struct wallpaper_control control;
     double start, sim_clock;
     bool gfx_ready, failed;
-    /* Whether any output animates; otherwise the simulation and audio capture stop. */
+    /* Whether any output animates; otherwise the simulation stops. */
     bool active;
 };
 
@@ -315,12 +313,6 @@ static bool render(struct output *o, double elapsed)
      * Like the original, a single step never exceeds 0.1 s. */
     double dt = elapsed - a->sim_clock;
     if (dt > 0) {
-        struct audio_state music;
-        audio_poll(a->audio, &music);
-        if (a->sim->lock_target || a->sim->lock_mix > 0.08)
-            sim_audio(a->sim, false, 0, NULL, 0);
-        else
-            sim_audio(a->sim, music.active, music.bass, music.strength, music.kicks);
         sim_step(a->sim, dt > 0.1 ? 0.1 : dt);
         a->sim_clock = elapsed;
     }
@@ -343,14 +335,11 @@ static void set_active(struct app *a, bool active)
 {
     if (active == a->active) return;
     if (active) {
-        /* Do not simulate the time or replay kicks collected while inactive. */
-        struct audio_state discard;
-        audio_poll(a->audio, &discard);
+        /* Do not simulate the time spent inactive. */
         a->start = now() - a->sim_clock;
         struct output *o;
         wl_list_for_each(o, &a->outputs, link) o->redraw = true;
     }
-    audio_set_active(a->audio, active);
     a->active = active;
 }
 
@@ -421,7 +410,7 @@ static bool loop(struct app *a, int sigfd)
     }
 }
 
-static bool wallpaper(const char *screen, const struct settings *cfg, bool listen, int control_fd)
+static bool wallpaper(const char *screen, const struct settings *cfg, int control_fd)
 {
     struct app *a = calloc(1, sizeof(*a));
     if (!a) return false;
@@ -466,7 +455,6 @@ static bool wallpaper(const char *screen, const struct settings *cfg, bool liste
         if (!found) { fprintf(stderr, "no Wayland output named %s\n", screen); goto done; }
     }
     if (!graphics_egl(&a->gfx, EGL_PLATFORM_WAYLAND_KHR, a->display, EGL_WINDOW_BIT)) goto done;
-    if (listen) a->audio = audio_start();
     a->start = now();
     a->active = true;
     ok = loop(a, sigfd);
@@ -488,7 +476,6 @@ done:;
     if (a->registry) wl_registry_destroy(a->registry);
     if (a->display) wl_display_disconnect(a->display);
     if (sigfd >= 0) close(sigfd);
-    audio_stop(a->audio);
     free(a->sim);
     free(a);
     return ok;
@@ -497,15 +484,13 @@ done:;
 static void usage(FILE *stream, const char *name)
 {
     fprintf(stream,
-            "Usage: %s [--output NAME] [--accent RRGGBB] [--no-audio] [--lock-mode]\n"
-            "       %s --preview FILE WIDTH HEIGHT SECONDS [--accent RRGGBB] [--lock-mode]\n"
-            "       %s --kicks    print bass kicks detected in the playing audio\n",
-            name, name, name);
+            "Usage: %s [--output NAME] [--accent RRGGBB] [--lock-mode]\n"
+            "       %s --preview FILE WIDTH HEIGHT SECONDS [--accent RRGGBB] [--lock-mode]\n",
+            name, name);
 #ifdef CRYSTALLIZE_WITH_MUSIC
     fprintf(stream, "       %s --render-video MUSIC.txt WIDTH HEIGHT FPS [--accent RRGGBB] | ffmpeg ...\n", name);
 #endif
-    fputs("The default accent is Wedgewood blue (8698df); the original wallpaper uses 2e8cf5.\n"
-          "While audio plays, strikes follow strong bass kicks instead of the timer.\n", stream);
+    fputs("The default accent is Wedgewood blue (8698df); the original wallpaper uses 2e8cf5.\n", stream);
 }
 
 static bool accent(const char *text, float *rgb)
@@ -527,32 +512,6 @@ static int dimension(const char *text)
     return (*text && !*end && value >= 1 && value <= 8192) ? (int)value : 0;
 }
 
-static int print_kicks(void)
-{
-    sigset_t mask;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGTERM);
-    struct timespec poll_every = {0, 10000000}, start;
-    struct audio *audio = audio_start();
-    if (!audio || sigprocmask(SIG_BLOCK, &mask, NULL) < 0) { audio_stop(audio); return 1; }
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    bool was_active = false;
-    printf("Listening to the default output; Ctrl+C to stop.\n");
-    while (sigtimedwait(&mask, NULL, &poll_every) < 0) {
-        struct audio_state st;
-        audio_poll(audio, &st);
-        double t = now() - (start.tv_sec + start.tv_nsec * 1e-9);
-        if (st.active != was_active) printf("%8.3f  %s\n", t, st.active ? "audio playing" : "silence: timed strikes");
-        was_active = st.active;
-        for (int i = 0; i < st.kicks; ++i)
-            printf("%8.3f  kick %.2f -> %s\n", t, st.strength[i], st.strength[i] >= STRONG_KICK ? "strike" : "arc");
-        fflush(stdout);
-    }
-    audio_stop(audio);
-    return 0;
-}
-
 int main(int argc, char **argv)
 {
     struct settings cfg;
@@ -562,13 +521,10 @@ int main(int argc, char **argv)
     const char *music = NULL;
     int fps = 0;
 #endif
-    bool listen = true;
     int w = 0, h = 0, control_fd = -1;
     double t = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--help") == 0) { usage(stdout, argv[0]); return 0; }
-        if (strcmp(argv[i], "--kicks") == 0 && argc == 2) return print_kicks();
-        if (strcmp(argv[i], "--no-audio") == 0) { listen = false; continue; }
         if (strcmp(argv[i], "--lock-mode") == 0) { cfg.lock_mode = true; continue; }
         if (strcmp(argv[i], "--control-fd") == 0 && i + 1 < argc && control_fd < 0) {
             control_fd = dimension(argv[++i]);
@@ -614,5 +570,5 @@ int main(int argc, char **argv)
     }
 #endif
     if (preview) return graphics_preview(preview, w, h, t, &cfg) ? 0 : 1;
-    return wallpaper(screen, &cfg, listen, control_fd) ? 0 : 1;
+    return wallpaper(screen, &cfg, control_fd) ? 0 : 1;
 }

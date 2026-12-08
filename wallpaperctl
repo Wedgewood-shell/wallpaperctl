@@ -108,7 +108,7 @@ def main():
     commands.add_parser("list", help="list the wallpapers in the collection")
     setter = commands.add_parser("set", help="set a wallpaper and replace the previous managed one")
     setter.add_argument("wallpaper", choices=WALLPAPERS)
-    setter.add_argument("args", nargs=argparse.REMAINDER, help="options for the wallpaper (e.g. --no-audio)")
+    setter.add_argument("args", nargs=argparse.REMAINDER, help="options for the wallpaper (e.g. --lock-mode)")
     for cmd, help_text in {
         "pause": "keep the last frame visible and suspend animation",
         "resume": "resume animation from the last frame",

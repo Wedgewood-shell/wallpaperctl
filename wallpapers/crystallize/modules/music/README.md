@@ -4,7 +4,7 @@ An optional module that analyzes audio files and renders Crystallize videos
 from the resulting music tracks. Run `make music` from the collection root to
 build `build/crystal-analyze` and `build/crystallize-music`. `make check-music`
 smoke-tests one headless frame without downloading models or needing a song.
-The base build and its live PipeWire kick detector do not need this module.
+The base build does not need this module (and does not react to audio itself).
 
 ## Music analysis engine (`crystal-analyze`)
 
