@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Select and control a wallpaper in the current Wayland session."""
+
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parent
+WALLPAPERS = {"crystallize": ROOT / "build/crystallize"}
+STATES = {"running": "running", "paused": "paused", "stopping": "stopping",
+          "locked": "running (Lock mode)", "locked-paused": "paused (Lock mode)",
+          "auto-paused": "paused automatically", "locked-auto-paused": "paused automatically (Lock mode)"}
+
+
+def session_dir():
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        raise RuntimeError("XDG_RUNTIME_DIR is not set; run this inside your Wayland session")
+    display = Path(os.environ.get("WAYLAND_DISPLAY") or "wayland-0")
+    key = hashlib.sha256(os.fsencode(Path(runtime) / display)).hexdigest()[:16]
+    folder = Path(runtime) / f"wallpaperctl-{key}"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    return folder
+
+
+def request(folder, command, timeout=1):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+        # Linux assigns this reply address no on-disk pathname to clean up.
+        client.bind(b"\0wallpaperctl-" + uuid.uuid4().hex.encode())
+        client.settimeout(timeout)
+        try:
+            client.connect(str(folder / "control.sock"))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return None
+        try:
+            client.send(command.encode())
+            reply = client.recv(32).decode()
+        except TimeoutError as exc:
+            raise RuntimeError(f"Wallpaper is not responding. See {folder / 'wallpaper.log'}") from exc
+        if reply == "error":
+            raise RuntimeError(f"The wallpaper does not support {command!r}")
+        if reply not in STATES:
+            raise RuntimeError(f"Unexpected wallpaper response: {reply!r}")
+        return reply
+
+
+def stop(folder):
+    reply = request(folder, "stop")
+    if reply is None:
+        return False
+    if reply != "stopping":
+        raise RuntimeError("Wallpaper did not acknowledge stop")
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            try:
+                probe.connect(str(folder / "control.sock"))
+            except (FileNotFoundError, ConnectionRefusedError):
+                return True
+        time.sleep(0.05)
+    raise RuntimeError("Wallpaper did not exit")
+
+
+def start(folder, name, args):
+    binary = WALLPAPERS[name]
+    if not os.access(binary, os.X_OK):
+        raise RuntimeError(f"{binary} is not built; run 'make {name}' first")
+    stop(folder)
+    control = folder / "control.sock"
+    control.unlink(missing_ok=True)
+    log = folder / "wallpaper.log"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server, log.open("wb") as output:
+        server.bind(str(control))
+        fd = server.fileno()
+        proc = subprocess.Popen(
+            [str(binary), "--control-fd", str(fd), *args],
+            start_new_session=True, pass_fds=(fd,), stdin=subprocess.DEVNULL,
+            stdout=output, stderr=subprocess.STDOUT,
+        )
+    try:
+        # A reply means the renderer initialized Wayland and reached its loop.
+        state = request(folder, "status", timeout=5)
+        if state not in {"running", "locked"}:
+            raise RuntimeError("Wallpaper did not start")
+    except (OSError, RuntimeError) as exc:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        control.unlink(missing_ok=True)
+        raise RuntimeError(f"Could not set {name}: {exc}. See {log}") from exc
+    (folder / "selected").write_text(name)
+    return state
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="list the wallpapers in the collection")
+    setter = commands.add_parser("set", help="set a wallpaper and replace the previous managed one")
+    setter.add_argument("wallpaper", choices=WALLPAPERS)
+    setter.add_argument("args", nargs=argparse.REMAINDER, help="options for the wallpaper (e.g. --no-audio)")
+    for cmd, help_text in {
+        "pause": "keep the last frame visible and suspend animation",
+        "resume": "resume animation from the last frame",
+        "toggle": "toggle between paused and running",
+        "lock": "animate into the wallpaper’s visual Lock mode",
+        "lock-now": "switch to Lock mode at once, without animating",
+        "unlock": "animate back to the normal wallpaper layout",
+        "status": "show the selected wallpaper and its state",
+        "stop": "remove the wallpaper from the desktop",
+        "auto-pause": "pause for a governor (separately from pause; resume does not undo it)",
+        "auto-resume": "undo auto-pause",
+    }.items():
+        commands.add_parser(cmd, help=help_text)
+    for cmd, help_text in {
+        "pause-output": "stop animating on one output (e.g. eDP-1)",
+        "resume-output": "animate on that output again",
+    }.items():
+        commands.add_parser(cmd, help=help_text).add_argument("output")
+    opts = parser.parse_args()
+    if opts.command == "list":
+        for name, binary in WALLPAPERS.items():
+            print(f"{name}{'' if os.access(binary, os.X_OK) else ' (not built)'}")
+        return 0
+    try:
+        os.umask(0o077)
+        folder = session_dir()
+        with (folder / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if opts.command == "set":
+                args = opts.args[1:] if opts.args[:1] == ["--"] else opts.args
+                state = start(folder, opts.wallpaper, args)
+                print(f"{opts.wallpaper}: {STATES[state]}")
+            elif opts.command == "stop":
+                stopped = stop(folder)
+                for file in ("control.sock", "selected"):
+                    (folder / file).unlink(missing_ok=True)
+                print("Wallpaper stopped." if stopped else "No managed wallpaper running.")
+            else:
+                command = opts.command
+                if command in ("pause-output", "resume-output"):
+                    command += " " + opts.output
+                state = request(folder, command)
+                if state is None:
+                    print("No managed wallpaper running.")
+                    return 0 if opts.command == "status" else 1
+                name = (folder / "selected").read_text().strip()
+                print(f"{name}: {STATES[state]}")
+    except (OSError, RuntimeError) as exc:
+        print(f"wallpaperctl: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

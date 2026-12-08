@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Pause the wallpaper while animating it is not worth it.
+
+- While the system is busy with something else: when CPU or GPU load, excluding the
+  wallpaper's and the compositor's own share, stays above 80% for 3 s, pause it
+  (`auto-pause`); resume once both stay below 50% for 10 s.
+- On the laptop panel at zero brightness: stop animating on that output only
+  (`pause-output`), so an external monitor keeps its animation.
+
+(While a window hides the wallpaper, niri sends it no frames with the `idle-when-hidden` layer
+rule; and with the lid closed while docked, niri turns the panel off.)
+
+These pauses are separate from `wallpaperctl pause`, which they never undo. Run this inside
+the Wayland session, next to wallpaperctl.
+"""
+
+import glob
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent
+CTL = ROOT / "wallpaperctl"
+INTERVAL = 1.0
+BUSY, BUSY_FOR = 0.80, 3.0
+CALM, CALM_FOR = 0.50, 10.0
+OWN = ("crystallize", "niri")
+INTERNAL = ("eDP", "LVDS", "DSI")
+RC6 = sorted(glob.glob("/sys/class/drm/card*/gt/gt0/rc6_residency_ms"))
+# WALLPAPER_GOVERNOR_BACKLIGHT overrides the brightness files (a glob), e.g. for tests.
+BACKLIGHTS = sorted(glob.glob(os.environ.get("WALLPAPER_GOVERNOR_BACKLIGHT",
+                                            "/sys/class/backlight/*/brightness")))
+
+
+def log(text):
+    print(f"wallpaper-governor: {text}", flush=True)
+
+
+def read(path):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return None
+
+
+def own_pids():
+    uid = os.getuid()
+    pids = []
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid == uid and read(f"/proc/{entry.name}/comm").strip() in OWN:
+                pids.append(int(entry.name))
+        except (OSError, AttributeError):
+            continue
+    return pids
+
+
+def wallpaper_pid():
+    for pid in own_pids():
+        if (read(f"/proc/{pid}/comm") or "").strip() == "crystallize":
+            return pid
+    return None
+
+
+def cpu_ticks():
+    """(busy, total) jiffies over all CPUs."""
+    fields = [int(x) for x in read("/proc/stat").split("\n", 1)[0].split()[1:]]
+    idle = fields[3] + fields[4]
+    total = sum(fields[:8])
+    return total - idle, total
+
+
+def process_ticks(pid):
+    stat = read(f"/proc/{pid}/stat")
+    if not stat:
+        return 0
+    fields = stat.rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
+
+def gpu_ns(pid):
+    """GPU engine time of a process's DRM clients (deduplicated by client id)."""
+    seen, total = set(), 0
+    try:
+        fds = os.listdir(f"/proc/{pid}/fdinfo")
+    except OSError:
+        return 0
+    for fd in fds:
+        text = read(f"/proc/{pid}/fdinfo/{fd}")
+        if not text or "drm-client-id" not in text:
+            continue
+        client = None
+        for line in text.splitlines():
+            key, _, value = line.partition(":")
+            if key == "drm-client-id":
+                client = value.strip()
+            elif key.startswith("drm-engine-") and not key.startswith("drm-engine-capacity"):
+                if (client, key) not in seen:
+                    seen.add((client, key))
+                    total += int(value.split()[0])
+    return total
+
+
+def gpu_idle_ms():
+    text = read(RC6[0]) if RC6 else None
+    return int(text) if text else None
+
+
+class Load:
+    """CPU and GPU load, excluding the wallpaper and the compositor."""
+
+    def __init__(self):
+        self.last = None
+
+    def sample(self):
+        pids = own_pids()
+        now = time.monotonic()
+        busy, total = cpu_ticks()
+        own_cpu = sum(process_ticks(p) for p in pids)
+        own_gpu = sum(gpu_ns(p) for p in pids)
+        idle = gpu_idle_ms()
+        current = (now, busy, total, own_cpu, own_gpu, idle, set(pids))
+        last, self.last = self.last, current
+        if not last or last[6] != current[6]:
+            return None  # first sample, or a process came or went
+        dt = now - last[0]
+        cpu = max(0.0, (busy - last[1]) - (own_cpu - last[3])) / max(1, total - last[2])
+        gpu = 0.0
+        if idle is not None and last[5] is not None:
+            gpu = 1 - (idle - last[5]) / (dt * 1000)
+            gpu = max(0.0, gpu - (own_gpu - last[4]) / (dt * 1e9))
+        return min(cpu, 1.0), min(gpu, 1.0)
+
+
+def internal_outputs():
+    try:
+        out = subprocess.run(["niri", "msg", "--json", "outputs"], capture_output=True,
+                             text=True, timeout=3, check=True).stdout
+        return sorted(name for name in json.loads(out) if name.startswith(INTERNAL))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ["eDP-1"]
+
+
+def panel_dark():
+    values = [read(path) for path in BACKLIGHTS]
+    values = [int(v) for v in values if v and v.strip().isdigit()]
+    return bool(values) and all(v == 0 for v in values)
+
+
+def ctl(*args):
+    result = subprocess.run([str(CTL), *args], capture_output=True, text=True, timeout=5)
+    if result.returncode != 0:
+        log(f"wallpaperctl {' '.join(args)} failed: {(result.stderr or result.stdout).strip()}")
+    return result.returncode == 0
+
+
+def main():
+    load = Load()
+    busy_since = calm_since = None
+    auto_paused = False
+    held = set()
+    applied = None  # (pid, auto_paused, held) last sent
+
+    while True:
+        try:
+            auto_paused, busy_since, calm_since, held, applied = step(
+                load, auto_paused, busy_since, calm_since, held, applied)
+        except Exception as exc:  # keep governing; a bad sample must not stop it
+            log(f"error: {exc!r}")
+        time.sleep(INTERVAL)
+
+
+def step(load, auto_paused, busy_since, calm_since, held, applied):
+    """One pass: measure, decide, and tell the wallpaper what changed."""
+    sample = load.sample()
+    now = time.monotonic()
+    if sample:
+        peak = max(sample)
+        if not auto_paused:
+            busy_since = (busy_since or now) if peak > BUSY else None
+            if busy_since and now - busy_since >= BUSY_FOR:
+                auto_paused, calm_since = True, None
+                log(f"busy (CPU {sample[0]:.0%}, GPU {sample[1]:.0%}): pausing")
+        else:
+            calm_since = (calm_since or now) if peak < CALM else None
+            if calm_since and now - calm_since >= CALM_FOR:
+                auto_paused, busy_since = False, None
+                log(f"calm again (CPU {sample[0]:.0%}, GPU {sample[1]:.0%}): resuming")
+
+    dark = panel_dark()
+    want_held = set(internal_outputs()) if dark else set()
+    if want_held != held:
+        log("panel at zero brightness: pausing it" if dark else "panel lit: animating it again")
+
+    pid = wallpaper_pid()
+    state = (pid, auto_paused, frozenset(want_held))
+    if pid and state != applied:
+        restarted = not applied or applied[0] != pid
+        ok = True
+        if restarted or applied[1] != auto_paused:
+            ok &= ctl("auto-pause" if auto_paused else "auto-resume")
+        previous = set() if restarted else set(applied[2])
+        for name in sorted(want_held - previous):
+            ok &= ctl("pause-output", name)
+        for name in sorted(previous - want_held):
+            ok &= ctl("resume-output", name)
+        applied = state if ok else None
+    held = want_held
+    return auto_paused, busy_since, calm_since, held, applied
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)
