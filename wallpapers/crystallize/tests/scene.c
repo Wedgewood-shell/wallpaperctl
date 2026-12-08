@@ -487,6 +487,41 @@ static void lock_mode(void)
     puts("lock mode: continuous easing, flat rings, corner crop, visible shards and dots");
 }
 
+static bool sim_finite(const struct sim *s)
+{
+    for (int i = 0; i < 9; ++i)
+        if (!isfinite(s->view[i])) return false;
+    return isfinite(s->mel_h) && isfinite(s->mel_hv) && isfinite(s->lean_rise) &&
+           isfinite(s->lean_roll) && isfinite(s->bob);
+}
+
+/* A melody jumping between notes moves the melody spring's target. Frame times are uneven
+ * on a real desktop: a hitch, or the first frame after
+ * the compositor stops sending frames to a hidden wallpaper, gives a long step (capped at
+ * 0.1 s). The state must stay finite, or every vertex becomes NaN and each triangle is
+ * rasterised over the whole grid: a white screen at a few frames per second. */
+static void uneven_frames_stay_finite(void)
+{
+    struct settings cfg;
+    settings_default(&cfg);
+    struct frame f = {0};
+    assert(frame_layout(&f, 1920, 1200, &cfg));
+    sim_init(&a, &cfg, 11);
+    const double steps[] = {1 / 60.0, 0.1, 0.05, 1 / 30.0, 0.1, 0.1, 1 / 144.0, 0.07};
+    for (int i = 0; i < 60 * 60; ++i) {
+        /* A sung line jumping between low and high notes, with pauses. */
+        struct music m = {.energy = 0.6f, .drive = 0.8f, .intensity = 0.9f,
+                          .voice = (i / 45) % 4 == 3 ? 0 : 1, .melody = (i / 45) % 2 ? 0.95f : 0.05f};
+        sim_music(&a, &m, NULL, 0, NULL, 0, 0, 0);
+        sim_step(&a, steps[i % 8]);
+        assert(sim_finite(&a));
+        assert(a.mel_h > -0.1f && a.mel_h < 1.1f);
+    }
+    scene_render(&a, &f);
+    frame_free(&f);
+    puts("uneven frames: the melody spring stays finite with 0.1 s steps");
+}
+
 int main(void)
 {
     check_layout(1, 1);
@@ -507,6 +542,7 @@ int main(void)
     bass_pump();
     hypernova();
     lock_mode();
+    uneven_frames_stay_finite();
     puts("scene tests passed");
     return 0;
 }

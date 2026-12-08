@@ -921,7 +921,9 @@ void sim_charge(struct sim *s) { s->pending_charges++; }
 void sim_release(struct sim *s) { s->pending_releases++; }
 
 /* Melody height on a stiff, critically damped spring (steps stay crisp
- * without jumping), and the lean. */
+ * without jumping), and the lean. The spring is solved exactly, like the
+ * lock spring: explicit integration of this stiffness diverges for steps
+ * above 1/w (45 ms), which real frame times reach. */
 static void update_melody(struct sim *s, double dt)
 {
     const bool music = s->music;
@@ -929,9 +931,10 @@ static void update_melody(struct sim *s, double dt)
     s->mel_on += (target_on - s->mel_on) * (float)(1 - exp(-dt / (target_on > s->mel_on ? 0.06 : 0.35)));
     const double w = 22, h0 = s->mel_h;
     double target = music ? s->m.melody : 0.5;
-    double a = w * w * (target - s->mel_h) - 2 * w * s->mel_hv;
-    s->mel_hv += (float)(a * dt);
-    s->mel_h += (float)(s->mel_hv * dt);
+    double y = s->mel_h - target, v = s->mel_hv;
+    double c = v + w * y, decay = exp(-w * dt);
+    s->mel_h = (float)(target + (y + c * dt) * decay);
+    s->mel_hv = (float)((v - w * c * dt) * decay);
     double slope = dt > 0 ? (s->mel_h - h0) / dt : 0;
     s->mel_slope += (float)((slope - s->mel_slope) * (1 - exp(-dt / 0.35)));
     /* lean: the picture rises with the pitch and rolls toward a rising or
@@ -1333,7 +1336,8 @@ static void raster_tri(struct ctx *c, double x0, double y0, double z0, double x1
 {
     struct frame *f = c->f;
     double area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-    if (area > -1e-9 && area < 1e-9) return;
+    /* Also skips non-finite triangles, whose bounds fmin/fmax would widen to the whole grid. */
+    if (!(fabs(area) >= 1e-9) || !isfinite(area)) return;
     double minX = fmin(x0, fmin(x1, x2)) - fat, maxX = fmax(x0, fmax(x1, x2)) + fat;
     double minY = fmin(y0, fmin(y1, y2)) - fat, maxY = fmax(y0, fmax(y1, y2)) + fat;
     int ix0 = (int)fmax(0, ceil(minX - 0.5)), ix1 = (int)fmin(f->cols - 1, floor(maxX - 0.5));
