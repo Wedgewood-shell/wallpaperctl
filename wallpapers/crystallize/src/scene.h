@@ -10,6 +10,7 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define NGLYPHS 19   /* " .,:;-=+*x%#@|/\\_'·" */
@@ -62,7 +63,49 @@ struct bolt {
 };
 
 struct shard_state { float phase, rad, size, ax[3], spin, bob; double m[9]; };
+struct window_shard {
+    uint64_t id;
+    struct shard_state shard;
+    double born, impact[3];  /* strike endpoint before joining the orbit */
+    bool pending;
+};
+
 struct mote { float rho, phi, y, w, tw, ts; };
+
+#define DESKTOP_DEPARTURES 24
+#define DESKTOP_FRAGMENTS 120
+struct departure {
+    struct shard_state shard;
+    double impact[3], scale, age;
+};
+struct fragment {
+    struct mote orbit;
+    double born, impact[3], velocity[3];
+};
+
+enum desktop_axis { DESKTOP_COLUMNS, DESKTOP_WORKSPACES, DESKTOP_AXES };
+struct desktop_turn { double angle, target; bool tracking; };
+enum flip_input { FLIP_SHORTCUT, FLIP_DRAG, FLIP_RELEASE };
+struct ring_flip {
+    double angle[NRINGS], base[NRINGS], half_turn[NRINGS];
+    double progress, from, target, elapsed, duration;
+    bool dragging;
+    unsigned queued;
+};
+struct desktop_scene {
+    bool enabled;
+    float input, input_activity, energy, impulse;
+    float overload_charge, arc_timer;
+    bool overloaded;
+    struct desktop_turn turn[DESKTOP_AXES];
+    struct ring_flip flip[DESKTOP_AXES];
+    struct window_shard *windows;
+    size_t count, capacity;
+    double next_birth;
+    struct departure departures[DESKTOP_DEPARTURES];
+    struct fragment fragments[DESKTOP_FRAGMENTS];
+    size_t ndepartures, nfragments, next_fragment;
+};
 
 /* Musical state for one simulation step, each 0..1. */
 struct music {
@@ -117,6 +160,7 @@ struct sim {
     float crackle_t, arc_t, bob, audio_bass;
     struct projection ref;
     struct shard_state shards[7];
+    struct desktop_scene desktop;
     struct mote motes[150];
     float stars[260 * 4];
     struct bolt bolts[MAX_BOLTS];
@@ -180,6 +224,14 @@ void sim_step(struct sim *s, double dt);
 void sim_set_lock(struct sim *s, bool locked);
 /* Jumps to Lock mode without animating (nobody is watching, e.g. the lid is closed). */
 void sim_snap_lock(struct sim *s);
+
+void sim_desktop_start(struct sim *s);
+void sim_desktop_stop(struct sim *s);
+void sim_desktop_quiet(struct sim *s);
+void sim_desktop_motion(struct sim *s, enum desktop_axis axis, double distance, bool tracking);
+/* Drag progress in workspace/column units; release to -1, 0 (cancel) or 1. */
+void sim_desktop_ring_flip(struct sim *s, enum desktop_axis axis, enum flip_input input, double progress);
+void sim_desktop_window(struct sim *s, uint64_t id, bool open, bool animate);
 
 /* Kicks at or above this strength strike; weaker kicks spawn arcs. */
 #define STRONG_KICK 0.65f

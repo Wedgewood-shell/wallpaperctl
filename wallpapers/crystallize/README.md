@@ -24,8 +24,9 @@ the binary (SIL Open Font License 1.1, see `assets/OFL.txt`).
 
 Requires GCC 15+ or another C23 compiler with `#embed`, `make`, `pkg-config`,
 `wayland-scanner`, Wayland client and EGL libraries, `wayland-protocols`
-(including fractional scale v1), EGL 1.5, OpenGL ES 3, FreeType (built with
-Brotli, for WOFF2), and libpng.
+(including fractional scale v1 and `ext-idle-notify-v1` with the version 2
+requests), EGL 1.5, OpenGL ES 3, FreeType (built with Brotli, for WOFF2),
+libpng, and json-c.
 
 ```sh
 make
@@ -48,6 +49,35 @@ For foreground testing, run `./build/crystallize` directly and stop it with
 Ctrl+C. Direct launches are not managed by `wallpaperctl`. Stop any other
 background client first; stacking order on the same background layer is not
 guaranteed.
+
+## Desktop Reaction (default on niri)
+
+- The center gem flips up or down with workspace switches and turns left or
+  right with column switches. Each ring flips 180° over its own diameter,
+  independently choosing a direction, with no bounce or return on a committed
+  switch. With the [Wedgewood niri fork](https://github.com/Wedgewood-shell/desktop)'s
+  `ViewStream`, the scene follows the swipe until release, then the gem and
+  rings ease into their final pose, even after the desktop stops moving. The
+  rings return to their starting pose if the swipe is cancelled. On stock niri
+  the scene reacts after the switch instead.
+- Isolated keystrokes and brief pointer motion leave the gem and rings at idle.
+  Sustained input charges the gem and speeds up the rings; a longer burst of
+  fast typing or pointer motion overloads the gem. Forked arcs jump from its
+  tips to the outer ring while it trembles. Wayland idle notifications don't
+  distinguish typing from pointer motion, and the wallpaper never reads key
+  codes or cursor coordinates. After input stops, the arcs die out and motion settles.
+- Four shards are always present. Each open window across all workspaces adds
+  one more: a bolt lands with a stronger shake and a shard appears at the impact.
+  On close, the gem fires at that shard; it shatters and the fragments join
+  the orbiting dots. Windows already open at launch get shards without lightning.
+  The wallpaper stays click-through; neither shards nor fragments take input.
+
+No shortcut or touchpad configuration is needed. Without niri IPC, Crystallize
+keeps its original timed animation. To use that animation on niri too:
+
+```sh
+./wallpaperctl set crystallize --no-desktop-reaction
+```
 
 ## Lock mode
 
@@ -83,15 +113,15 @@ when you resume.
   per output, supports fractional scale, and draws when the compositor issues a
   frame callback; there is no configurable FPS policy yet.
 - `make check` checks layouts at varied sizes, deterministic rendering for a
-  fixed seed, the strike rate over a simulated two minutes, and the graphics
-  path with a headless PNG preview.
+  fixed seed, the original strike rate, desktop reactions and niri IPC replay,
+  and the graphics path with a headless PNG preview.
 - `make bench-scene` reports CPU microseconds per simulation step plus scene
   render and a checksum, alternating 1920×1080 and 1920×1200 grids. It excludes
   GL uploads, presentation, and the compositor.
 
-The live wallpaper does not react to audio: lightning strikes follow the
-original's timer. Music reactions (kicks, drops, melody) come from the offline
-analysis of the [music module](modules/music/README.md). Not ported:
+The live wallpaper does not react to audio. Music reactions (kicks, drops,
+melody) come from the offline analysis of the [music module](modules/music/README.md).
+Previews and offline video do not connect to the desktop. Not ported:
 Wallpaper Engine's audio listener, drag to rotate, click to strike, zoom, and
 the original's automatic cell-size increase on slow machines.
 

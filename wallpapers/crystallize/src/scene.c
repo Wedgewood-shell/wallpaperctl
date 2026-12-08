@@ -15,7 +15,9 @@ enum { G_SPACE, G_DOT, G_COMMA, G_COLON, G_SEMI, G_DASH, G_EQ, G_PLUS, G_STAR, G
        G_PCT, G_HASH, G_AT, G_PIPE, G_SL, G_BS, G_US, G_APOS, G_MID };
 enum { M_NONE, M_CRYSTAL, M_RING, M_SHARD, M_POINT };
 enum { K_NONE, K_EDGE, K_BOLT, K_HALO, K_DUST, K_GOLD };
-enum { B_CRACKLE, B_ARC, B_RING_ARC, B_STRIKE, B_SHARD_ARC };
+enum { B_CRACKLE, B_ARC, B_RING_ARC, B_STRIKE, B_SHARD_ARC, B_OVERLOAD_ARC, B_DISCHARGE };
+#define SHATTER_TIME 0.085
+#define FRAGMENT_FLIGHT 1.25
 
 static const float BAYER[16] = {
     0.5f/16-0.5f, 8.5f/16-0.5f, 2.5f/16-0.5f, 10.5f/16-0.5f,
@@ -286,10 +288,33 @@ static void update_models(struct sim *s)
     rot_axis(0, 1, 0, s->phase * 0.33, a);
     rot_axis(1, 0, 0, sin(s->phase * 0.6) * 0.08, b);
     mul3(b, a, s->crystal_m);
+    if (s->desktop.enabled && !s->music) {
+        /* Turn about the screen axes, not the already tilting gem axes. */
+        rot_axis(s->orient[0], s->orient[1], s->orient[2], s->desktop.turn[DESKTOP_WORKSPACES].angle, a);
+        rot_axis(s->orient[3], s->orient[4], s->orient[5], s->desktop.turn[DESKTOP_COLUMNS].angle, b);
+        mul3(a, b, a);
+        mul3(a, s->crystal_m, s->crystal_m);
+        /* A quick, local tremor; reserve strong full-frame shake for a window opening. */
+        double tremor = smooth01((s->desktop.overload_charge - 0.50) / 0.50) * (1 - s->lock_mix);
+        if (s->cfg.shake && tremor > 0) {
+            rot_axis(1, 0.65, 0.4, tremor * (0.050 * sin(s->time * 91) + 0.023 * sin(s->time * 47)), a);
+            mul3(a, s->crystal_m, s->crystal_m);
+        }
+    }
     for (int r = 0; r < NRINGS; ++r) {
         const struct ring_def *d = &ring_defs[r];
         rot_axis(d->axis[0], d->axis[1], d->axis[2], s->rings[r].angle, a);
         mul3(a, d->base, s->ring_m[r]);
+        if (s->desktop.enabled && !s->music) {
+            /* The mesh lies in its local XZ plane. Post-multiplying turns
+             * each ring over its own diameter, not a screen-space axis. */
+            static const double diameter[NRINGS][2] = {{1, 0}, {0.77, 0.64}, {0.42, -0.91}};
+            double flip = s->desktop.flip[DESKTOP_WORKSPACES].angle[r] + s->desktop.flip[DESKTOP_COLUMNS].angle[r];
+            if (flip != 0) {
+                rot_axis(diameter[r][0], 0, diameter[r][1], flip, b);
+                mul3(s->ring_m[r], b, s->ring_m[r]);
+            }
+        }
     }
     rot_axis(1, 0, 0, 0.42, a); rot_axis(0, 0, 1, 0.2, b); mul3(a, b, s->orbit_m);
     s->bob = (float)(0.07 * sin(s->phase * 0.9) + s->lean_rise);
@@ -310,6 +335,7 @@ void sim_set_lock(struct sim *s, bool locked)
         }
     }
     s->lock_target = locked;
+    if (locked) sim_desktop_quiet(s);
 }
 
 void sim_snap_lock(struct sim *s)
@@ -346,15 +372,29 @@ static void crystal_vertex(const struct sim *s, int idx, double *o)
 }
 
 /* Orbit position of small gem k (object space), as drawn. */
-static void shard_pos(const struct sim *s, int k, double *o)
+static void orbit_pos(const struct sim *s, const struct shard_state *sh, double phase, double *o)
 {
-    const struct shard_state *sh = &s->shards[k];
-    double th = sh->phase + s->shard_orbit, rad = sh->rad * s->shard_scale;
+    double th = phase + s->shard_orbit, rad = sh->rad * s->shard_scale;
     double lx = cos(th) * rad, ly = sin(s->phase * 0.8 + sh->bob) * 0.13, lz = sin(th) * rad;
     const double *OM = s->orbit_m;
     o[0] = OM[0]*lx + OM[1]*ly + OM[2]*lz;
     o[1] = OM[3]*lx + OM[4]*ly + OM[5]*lz;
     o[2] = OM[6]*lx + OM[7]*ly + OM[8]*lz;
+}
+
+static double window_shard_pos(const struct sim *s, const struct window_shard *w, double *pos)
+{
+    orbit_pos(s, &w->shard, w->shard.phase, pos);
+    if (w->born < 0 || s->time - w->born >= 0.72) return 1;
+    double age = s->time - w->born;
+    double t = smooth01((age - 0.22) / 0.50);
+    for (int j = 0; j < 3; ++j) pos[j] = w->impact[j] + t * (pos[j] - w->impact[j]);
+    return 0.35 + 0.65 * clampd(age / 0.16, 0, 1);
+}
+
+static void shard_pos(const struct sim *s, int k, double *o)
+{
+    orbit_pos(s, &s->shards[k], s->shards[k].phase, o);
 }
 
 static void crystal_surface(const struct sim *s, int face, double r1, double r2, double *o)
@@ -441,9 +481,10 @@ static struct bolt *new_bolt(struct sim *s, int type)
 
 /* power 1 reproduces the original strike; lower values are fainter, with
  * fewer branches, less light, flash and shake. */
+static void strike_to(struct sim *s, float power, int vidx, const double *dir, const double *target);
+
 static void spawn_strike(struct sim *s, float power)
 {
-    float bright = 0.5f + 0.5f * power;
     int vidx = 0;
     double dir[3] = {0, 1, 0}, target[3] = {0, 2, 0}, best = -1e9;
     for (int c = 0; c < 10; ++c) {
@@ -466,8 +507,14 @@ static void spawn_strike(struct sim *s, float power)
         score += RAND() * 0.12;
         if (score > best) { best = score; vidx = v; memcpy(dir, d, sizeof(d)); memcpy(target, e, sizeof(e)); }
     }
+    strike_to(s, power, vidx, dir, target);
+}
+
+static void strike_to(struct sim *s, float power, int vidx, const double *dir, const double *target)
+{
     struct bolt *b = new_bolt(s, B_STRIKE);
     if (!b) return;
+    float bright = 0.5f + 0.5f * power;
     double o[3];
     crystal_vertex(s, vidx, o);
     double len = sqrt((target[0]-o[0])*(target[0]-o[0]) + (target[1]-o[1])*(target[1]-o[1]) + (target[2]-o[2])*(target[2]-o[2]));
@@ -604,6 +651,38 @@ static void spawn_crackle(struct sim *s)
     b->r[0] = (float)r1; b->r[1] = (float)r2; b->r[2] = (float)r3; b->r[3] = (float)r4;
 }
 
+static void spawn_overload_arc(struct sim *s, float heat)
+{
+    struct bolt *b = new_bolt(s, B_OVERLOAD_ARC);
+    if (!b) return;
+    b->life = 0.19f + 0.08f * (float)RAND();
+    b->every = 0.046f;
+    b->power = heat;
+    b->light = 0.65f * heat;
+    b->seed = (uint32_t)(RAND() * 1e6);
+    b->vertex = RAND() < 0.6 ? 0 : 13;
+    b->ring = NRINGS - 1;
+    /* Bridge the open space from a gem tip to the outer ring. Favor a
+     * contact out along the tip and away from the projected silhouette. */
+    double tip[3], outward[3], best = -INFINITY;
+    crystal_vertex(s, b->vertex, tip);
+    memcpy(outward, tip, sizeof(outward));
+    norm3(outward);
+    float from[5];
+    project(s, &s->ref, tip[0], tip[1], tip[2], from);
+    for (int i = 0; i < 20; ++i) {
+        double u = (i + RAND()) / 20, q[3];
+        ring_point(s, b->ring, u, q);
+        float to[5];
+        project(s, &s->ref, q[0], q[1], q[2], to);
+        double gap = hypot((to[0] - from[0]) * s->ref.cw, (to[1] - from[1]) * s->ref.ch) * s->cam_d / s->ref.focal;
+        norm3(q);
+        double facing = q[0]*outward[0] + q[1]*outward[1] + q[2]*outward[2];
+        double score = 2 * facing + 0.65 * fmin(1, gap) - 0.18 * (to[2] - s->cam_d);
+        if (score > best) { best = score; b->u = (float)u; }
+    }
+}
+
 static void regenerate(struct sim *s, struct bolt *b)
 {
     double o[3], e[3];
@@ -611,13 +690,24 @@ static void regenerate(struct sim *s, struct bolt *b)
     case B_STRIKE:
         jitter_strike(s, b);
         break;
-    case B_ARC:
+    case B_DISCHARGE:
+        crystal_vertex(s, b->vertex, o);
+        for (int j = 0; j < 3; ++j) e[j] = b->end[j];
+        fractal(s, o, e, 5, 0.32, &b->lines[0]);
+        b->lines[0].intensity = 1;
+        b->lines[0].thick = true;
+        b->nlines = 1;
+        break;
+    case B_OVERLOAD_ARC:
+    case B_ARC: {
         crystal_vertex(s, b->vertex, o);
         ring_point(s, b->ring, b->u, e);
         fractal(s, o, e, 5, 0.3, &b->lines[0]);
-        b->lines[0].intensity = 0.88f; b->lines[0].thick = false;
+        bool overload = b->type == B_OVERLOAD_ARC;
+        b->lines[0].intensity = overload ? 0.86f + 0.14f * b->power : 0.88f;
+        b->lines[0].thick = overload;
         b->nlines = 1;
-        if (RAND() < 0.5) {
+        if (overload || RAND() < 0.5) {
             double d[3] = {e[0]-o[0], e[1]-o[1], e[2]-o[2]};
             norm3(d);
             int idx = (int)(4 + RAND() * 16);
@@ -628,6 +718,7 @@ static void regenerate(struct sim *s, struct bolt *b)
         for (int i = 0; i < 3; ++i) b->end[i] = (float)e[i];
         b->has_end = true;
         break;
+    }
     case B_RING_ARC:
         ring_point(s, b->ring, b->u, o);
         ring_point(s, b->ring + 1, b->u2, e);
@@ -802,6 +893,308 @@ void sim_init(struct sim *s, const struct settings *cfg, uint64_t seed)
     }
 }
 
+#define BASE_DESKTOP_SHARDS 4
+
+void sim_desktop_start(struct sim *s)
+{
+    s->desktop.enabled = true;
+    s->charge = 0.04f;
+}
+
+void sim_desktop_stop(struct sim *s)
+{
+    free(s->desktop.windows);
+    s->desktop = (struct desktop_scene){0};
+}
+
+void sim_desktop_quiet(struct sim *s)
+{
+    struct desktop_scene *d = &s->desktop;
+    d->input = d->input_activity = d->energy = d->impulse = d->overload_charge = d->arc_timer = 0;
+    d->overloaded = false;
+    d->ndepartures = 0;
+    for (int k = 0; k < DESKTOP_AXES; ++k) {
+        struct desktop_turn *t = &d->turn[k];
+        t->target = t->angle;
+        t->tracking = false;
+        struct ring_flip *f = &d->flip[k];
+        f->dragging = false;
+        f->duration = 0;
+        f->queued = 0;
+    }
+    for (size_t k = 0; k < d->count; ++k) d->windows[k].pending = false;
+    if (d->enabled) {
+        s->shake = 0;
+        int kept = 0;
+        for (int k = 0; k < s->nbolts; ++k) {
+            if (s->bolts[k].type == B_OVERLOAD_ARC || s->bolts[k].type == B_DISCHARGE) continue;
+            if (kept != k) s->bolts[kept] = s->bolts[k];
+            ++kept;
+        }
+        s->nbolts = kept;
+    }
+}
+
+void sim_desktop_motion(struct sim *s, enum desktop_axis axis, double distance, bool tracking)
+{
+    if (!s->desktop.enabled || s->lock_target) return;
+    struct desktop_turn *t = &s->desktop.turn[axis];
+    double rotation = -distance * (axis == DESKTOP_WORKSPACES ? TAU : TAU / 2);
+    t->target = t->angle + clampd(t->target - t->angle + rotation, -1.5 * TAU, 1.5 * TAU);
+    t->tracking = tracking;
+    s->desktop.impulse = fmaxf(s->desktop.impulse, tracking ? 0.36f : 0.48f);
+}
+
+static void pose_flip(struct ring_flip *f, double progress)
+{
+    f->progress = progress;
+    for (int r = 0; r < NRINGS; ++r)
+        f->angle[r] = remainder(f->base[r] + f->half_turn[r] * progress, TAU);
+}
+
+static void init_flip(struct sim *s, struct ring_flip *f)
+{
+    for (int r = 0; r < NRINGS; ++r) {
+        f->base[r] = f->angle[r];
+        f->half_turn[r] = RAND() < 0.5 ? PI : -PI;
+    }
+    f->progress = 0;
+}
+
+static void animate_flip(struct ring_flip *f, double target)
+{
+    f->from = f->progress;
+    f->target = target;
+    f->elapsed = 0;
+    f->duration = 0.14 + 0.40 * fabs(target - f->from);
+    if (target == f->from) f->duration = 0;
+}
+
+void sim_desktop_ring_flip(struct sim *s, enum desktop_axis axis, enum flip_input input, double progress)
+{
+    if (!s->desktop.enabled || s->lock_target) return;
+    struct ring_flip *f = &s->desktop.flip[axis];
+    switch (input) {
+    case FLIP_SHORTCUT:
+        if (f->duration || f->dragging) {
+            /* Finish the current half-turn before starting the next one. */
+            if (f->queued < 4) ++f->queued;
+            return;
+        }
+        init_flip(s, f);
+        animate_flip(f, 1);
+        break;
+    case FLIP_DRAG:
+        if (!f->dragging) {
+            init_flip(s, f);
+            f->dragging = true;
+            f->duration = 0;
+            f->queued = 0;
+        }
+        pose_flip(f, clampd(progress, -1, 1));
+        break;
+    case FLIP_RELEASE:
+        if (!f->dragging) return;
+        f->dragging = false;
+        animate_flip(f, progress);
+        break;
+    }
+}
+
+static void step_ring_flip(struct sim *s, struct ring_flip *f, double dt)
+{
+    if (f->dragging) return;
+    while (f->duration || f->queued) {
+        if (!f->duration) {
+            --f->queued;
+            init_flip(s, f);
+            animate_flip(f, 1);
+        }
+        double remaining = f->duration - f->elapsed;
+        if (dt < remaining) {
+            f->elapsed += dt;
+            double t = smooth01(f->elapsed / f->duration);
+            pose_flip(f, f->from + (f->target - f->from) * t);
+            return;
+        }
+        dt -= remaining;
+        pose_flip(f, f->target);
+        f->duration = 0;
+    }
+}
+
+void sim_desktop_window(struct sim *s, uint64_t id, bool open, bool animate)
+{
+    struct desktop_scene *d = &s->desktop;
+    size_t k = 0;
+    while (k < d->count && d->windows[k].id != id) ++k;
+    if (!open) {
+        if (k == d->count) return;
+        const struct window_shard *w = &d->windows[k];
+        /* The shard stops counting immediately. Its last drawn position becomes
+         * a short-lived target for the outgoing bolt, even during a birth. */
+        if (animate && !w->pending && !s->lock_target && s->lock_mix < 0.08 && d->ndepartures < DESKTOP_DEPARTURES) {
+            struct departure *out = &d->departures[d->ndepartures++];
+            *out = (struct departure){.shard = w->shard, .age = -1};
+            out->scale = window_shard_pos(s, w, out->impact);
+        }
+        d->windows[k] = d->windows[--d->count];
+        return;
+    }
+    if (k < d->count) return;
+    if (k == d->capacity) {
+        size_t cap = d->capacity ? d->capacity * 2 : 16;
+        struct window_shard *windows = realloc(d->windows, cap * sizeof(*windows));
+        if (!windows) return;
+        d->windows = windows;
+        d->capacity = cap;
+    }
+    struct window_shard *w = &d->windows[d->count++];
+    *w = (struct window_shard){.id = id, .born = -1, .pending = animate && !s->lock_target};
+    /* Choose a free-ish gap without moving any existing shard. */
+    double best = -1;
+    for (int i = 0; i < 24; ++i) {
+        double a = TAU * RAND(), score = TAU;
+        for (int b = 0; b < BASE_DESKTOP_SHARDS; ++b)
+            score = fmin(score, fabs(remainder(a - b * TAU / BASE_DESKTOP_SHARDS, TAU)));
+        for (size_t j = 0; j < k; ++j)
+            score = fmin(score, fabs(remainder(a - d->windows[j].shard.phase, TAU)));
+        if (score > best) { w->shard.phase = (float)a; best = score; }
+    }
+    double ax[3];
+    rand_unit(s, ax);
+    for (int i = 0; i < 3; ++i) w->shard.ax[i] = (float)ax[i];
+    w->shard.rad = (float)(2.22 + 0.48 * RAND());
+    w->shard.size = (float)(0.078 + 0.03 * RAND());
+    w->shard.spin = (float)(0.9 + 0.6 * RAND());
+    w->shard.bob = (float)(TAU * RAND());
+}
+
+static void step_desktop(struct sim *s, double dt)
+{
+    struct desktop_scene *d = &s->desktop;
+    d->impulse *= (float)exp(-dt / 0.48);
+    /* Ignore short bursts before they can charge the gem or speed up the
+     * rings. Desktop navigation and window impulses bypass this gate. */
+    float raw = s->lock_target ? 0 : d->input;
+    d->input_activity += (float)((raw - d->input_activity) * (1 - exp(-dt / 0.52)));
+    const float threshold = 0.43f;
+    float input = fmaxf(0, (d->input_activity - threshold) / (1 - threshold));
+    float level = s->lock_target ? 0 : fmaxf(input, d->impulse);
+    d->energy += (float)((level - d->energy) * (1 - exp(-dt / (level > d->energy ? 0.19 : 1.2))));
+    for (int k = 0; k < DESKTOP_AXES; ++k) {
+        struct desktop_turn *t = &d->turn[k];
+        /* Follow the finger while held, then let the gem finish its turn
+         * even after the compositor's camera has stopped. */
+        t->angle += (t->target - t->angle) * (1 - exp(-dt / (t->tracking ? 0.025 : 0.25)));
+        if (fabs(t->angle - t->target) < 0.0001) t->angle = t->target = remainder(t->target, TAU);
+        step_ring_flip(s, &d->flip[k], dt);
+    }
+    /* Only real input can sustain overload. Window strikes and swipe impulses
+     * contribute to energy, but never to this separate reservoir. */
+    bool dense = raw > 0.85f && d->input_activity > 0.67f;
+    d->overload_charge += (float)(((dense ? 1 : 0) - d->overload_charge) * (1 - exp(-dt / (dense ? 0.67 : 0.63))));
+    d->overloaded = d->overload_charge > (d->overloaded ? 0.55f : 0.83f);
+    if (!d->overloaded || s->lock_mix >= 0.08) { d->arc_timer = 0; return; }
+    d->arc_timer -= (float)dt;
+    if (d->arc_timer <= 0) {
+        spawn_overload_arc(s, d->overload_charge);
+        d->arc_timer = 0.15f + 0.10f * (float)RAND();
+    }
+}
+
+static int nearest_crystal_vertex(const struct sim *s, const double *point, double *dir)
+{
+    int vertex = 0;
+    double nearest = INFINITY;
+    for (int v = 0; v < crystal.nv; ++v) {
+        double from[3];
+        crystal_vertex(s, v, from);
+        double x = point[0] - from[0], y = point[1] - from[1], z = point[2] - from[2];
+        double dist = x*x + y*y + z*z;
+        if (dist < nearest) {
+            vertex = v;
+            nearest = dist;
+            dir[0] = x; dir[1] = y; dir[2] = z;
+        }
+    }
+    norm3(dir);
+    return vertex;
+}
+
+static void shatter(struct sim *s, const double *impact)
+{
+    struct desktop_scene *d = &s->desktop;
+    double ph = atan2(impact[2], impact[0]), rho = hypot(impact[0], impact[2]);
+    for (int i = 0; i < 9; ++i) {
+        /* Keep settled fragments in the normal mote population, recycling its
+         * oldest additions if many windows are closed in a session. */
+        struct fragment *p = &d->fragments[d->next_fragment];
+        d->next_fragment = (d->next_fragment + 1) % DESKTOP_FRAGMENTS;
+        if (d->nfragments < DESKTOP_FRAGMENTS) ++d->nfragments;
+        struct mote *m = &p->orbit;
+        m->rho = (float)clampd(rho + 1.25 * (RAND() - 0.5), 1.1, 3.1);
+        m->w = (float)((0.12 + RAND() * 0.22) / sqrt(m->rho));
+        m->phi = (float)remainder(ph + 0.85 * (RAND() - 0.5) - s->phase * m->w, TAU);
+        m->y = (float)clampd(impact[1] + 1.7 * (RAND() - 0.5), -1.8, 1.8);
+        m->tw = (float)(RAND() * TAU);
+        m->ts = (float)(1 + RAND() * 3);
+        p->born = s->time;
+        double dir[3];
+        rand_unit(s, dir);
+        double speed = 1.8 + 3.5 * RAND();
+        for (int j = 0; j < 3; ++j) { p->impact[j] = impact[j]; p->velocity[j] = dir[j] * speed; }
+    }
+}
+
+static void step_departures(struct sim *s, double dt)
+{
+    struct desktop_scene *d = &s->desktop;
+    for (size_t k = 0; k < d->ndepartures; ) {
+        struct departure *out = &d->departures[k];
+        if (out->age < 0) {
+            struct bolt *b = new_bolt(s, B_DISCHARGE);
+            if (b) {
+                double dir[3];
+                b->vertex = nearest_crystal_vertex(s, out->impact, dir);
+                for (int j = 0; j < 3; ++j) b->end[j] = (float)out->impact[j];
+                b->seed = (uint32_t)(RAND() * 1e6);
+                b->life = 0.29f; b->every = 0.043f; b->regen = b->every; b->light = 0.70f;
+                b->has_end = true;
+                regenerate(s, b);
+            }
+            out->age = 0;
+        } else if ((out->age += dt) >= SHATTER_TIME) {
+            shatter(s, out->impact);
+            d->impulse = fmaxf(d->impulse, 0.36f);
+            s->flash = fmaxf(s->flash, 0.20f);
+            d->departures[k] = d->departures[--d->ndepartures];
+            continue;
+        }
+        ++k;
+    }
+}
+
+static void birth_shard(struct sim *s)
+{
+    struct desktop_scene *d = &s->desktop;
+    if (s->lock_target || s->lock_mix > 0.08 || s->time < d->next_birth) return;
+    for (size_t k = 0; k < d->count; ++k) {
+        struct window_shard *w = &d->windows[k];
+        if (!w->pending) continue;
+        w->pending = false;
+        w->born = s->time;
+        orbit_pos(s, &w->shard, w->shard.phase, w->impact);
+        double dir[3];
+        int vertex = nearest_crystal_vertex(s, w->impact, dir);
+        strike_to(s, 0.72f, vertex, dir, w->impact);
+        if (s->cfg.shake) s->shake = fmaxf(s->shake, 1.38f);
+        d->impulse = fmaxf(d->impulse, 0.55f);
+        d->next_birth = s->time + 0.18;
+        return;
+    }
+}
+
 static void launch_pulse(struct sim *s, struct ring_state *st, float intensity, float speed, float life)
 {
     if (st->npulses == RING_PULSES) memmove(st->pulses, st->pulses + 1, sizeof(st->pulses[0]) * --st->npulses);
@@ -846,11 +1239,12 @@ static void update_rings(struct sim *s, double dt)
             float level = 0.35f + 0.8f * (float)band + 0.4f * m->energy;
             st->light_gain = level + (st->light_gain - level) * (float)exp(-dt / 0.25);
         } else {
-            st->velocity = (float)nominal;
-            st->glimmer = 0;
+            float energy = s->desktop.energy;
+            st->velocity = (float)(nominal * (s->desktop.enabled ? 0.07 + 1.1 * energy : 1));
+            st->glimmer = s->desktop.enabled ? 0.32f * energy : 0;
             st->scale = 1;
             st->scale_velocity = 0;
-            st->light_gain = 1;
+            st->light_gain = s->desktop.enabled ? 0.64f + 0.66f * energy : 1;
         }
         /* Bass pump: the kick's push arrives (inner ring first, rippling
          * outward), throwing the ring out a little and shoving it forward;
@@ -952,6 +1346,8 @@ void sim_step(struct sim *s, double dt)
     const double lock = s->lock_mix;
     const struct music *m = &s->m;
     bool music = s->music;
+    bool desktop = s->desktop.enabled && !music;
+    if (desktop) step_desktop(s, dt);
     /* Motion (spin, rings, shards, motes, twinkle, sparks) runs on its own
      * clock: slow in breakdowns, fast in drops, hurrying into a drop. */
     /* chaos: a build-up gets frantic as it nears the drop. calm: the drop
@@ -967,6 +1363,7 @@ void sim_step(struct sim *s, double dt)
     if (s->pending_cuts) { s->hushed = music; s->pending_cuts = 0; }
     s->hush += (float)(((s->hushed ? 1 : 0) - s->hush) * (1 - exp(-dt / (s->hushed ? 0.12 : 0.05))));
     double speed = music ? (0.4 + (1.3 * m->energy + 0.4 * m->tension) * I + 0.8 * s->chaos) * (1 - 0.88 * s->calm) : 1;
+    if (desktop) speed = 0.13 + 0.8 * s->desktop.energy;
     /* Held breath: motion slows to a crawl until the impact. */
     speed *= (1 - 0.85 * s->hush) * (1 - 0.94 * lock);
     s->phase += dt * speed;
@@ -1006,6 +1403,12 @@ void sim_step(struct sim *s, double dt)
         s->charge += (float)((heat - s->charge) * (1 - exp(-dt * 3)));
         s->glow_boost = 0.65f + (0.55f * m->energy + 0.35f * m->tension) * I;
         s->glimmer = m->density * (0.4f + 0.6f * m->energy) + 0.5f * m->tension * m->brightness;
+    } else if (desktop) {
+        float energy = s->desktop.energy;
+        birth_shard(s);
+        s->charge += (float)(((0.04 + 0.7 * energy) - s->charge) * (1 - exp(-dt * 3)));
+        s->glow_boost = 0.78f + 0.42f * energy;
+        s->glimmer = 0.4f * energy;
     } else {
         double charge_time = st > 0 ? 14 * pow(0.8, st - 1) : 12;
         s->charge = (float)fmin(1, s->charge + dt * (1 - lock) / charge_time);
@@ -1187,12 +1590,12 @@ void sim_step(struct sim *s, double dt)
 
     s->crackle_t -= (float)dt;
     if (s->crackle_t <= 0) {
-        if (lock < 0.08 && !s->lock_target) spawn_crackle(s);
+        if (lock < 0.08 && !s->lock_target && !desktop) spawn_crackle(s);
         s->crackle_t = (float)((0.45 + RAND() * 1.5) / (music ? 0.6 + 3 * s->glimmer + 2 * m->tension : 1));
     }
     s->arc_t -= (float)dt;
     if (s->arc_t <= 0) {
-        if (lock < 0.08 && !s->lock_target) spawn_arc(s);
+        if (lock < 0.08 && !s->lock_target && !desktop) spawn_arc(s);
         s->arc_t = (float)((2.0 + RAND() * 3.6 * (1.15 - s->charge)) *
                            (st > 0 ? clampd(1.5 - st * 0.1, 0.5, 1.5) : 1.8) /
                            (music ? 0.5 + 1.5 * m->energy : 1));
@@ -1213,6 +1616,7 @@ void sim_step(struct sim *s, double dt)
         kept++;
     }
     s->nbolts = kept;
+    if (desktop) step_departures(s, dt);
 }
 
 /* ---------------------------------------------------------------- layout */
@@ -1768,17 +2172,38 @@ void scene_render(struct sim *s, struct frame *f)
     }
 
     /* Shards follow the gem into the corner without fading out. */
-    for (int si = 0; si < 7; ++si) {
-        struct shard_state *sh = &s->shards[si];
-        double sp[3];
-        shard_pos(s, si, sp);
+    bool desktop = s->desktop.enabled && !s->music;
+    size_t base = desktop ? BASE_DESKTOP_SHARDS : 7;
+    size_t live = base + (desktop ? s->desktop.count : 0);
+    size_t count = live + (desktop ? s->desktop.ndepartures : 0);
+    for (size_t si = 0; si < count; ++si) {
+        const struct shard_state *sh;
+        double phase, sp[3], growth = 1;
+        if (si < base) {
+            sh = &s->shards[si];
+            phase = desktop ? si * TAU / BASE_DESKTOP_SHARDS : sh->phase;
+            orbit_pos(s, sh, phase, sp);
+        } else if (si < live) {
+            const struct window_shard *w = &s->desktop.windows[si - base];
+            if (w->pending) continue;
+            sh = &w->shard;
+            phase = sh->phase;
+            growth = window_shard_pos(s, w, sp);
+        } else {
+            const struct departure *out = &s->desktop.departures[si - live];
+            sh = &out->shard;
+            phase = sh->phase;
+            growth = out->scale;
+            memcpy(sp, out->impact, sizeof(sp));
+        }
         double px0 = sp[0], py0 = sp[1], pz0 = sp[2];
-        rot_axis(sh->ax[0], sh->ax[1], sh->ax[2], s->shard_spin * sh->spin + sh->phase, sh->m);
-        mul3(O, sh->m, MV);
+        double spin[9];
+        rot_axis(sh->ax[0], sh->ax[1], sh->ax[2], s->shard_spin * sh->spin + phase, spin);
+        mul3(O, spin, MV);
         double tx = O[0]*px0 + O[1]*py0 + O[2]*pz0;
         double ty = O[3]*px0 + O[4]*py0 + O[5]*pz0 + bob;
         double tz = O[6]*px0 + O[7]*py0 + O[8]*pz0 + D;
-        transform_verts(c, shard.pos, 6, MV, sh->size * (1 + 0.35 * s->shard_glow), tx, ty, tz);
+        transform_verts(c, shard.pos, 6, MV, growth * sh->size * (1 + 0.35 * s->shard_glow), tx, ty, tz);
         for (int fc = 0; fc < 8; ++fc) {
             int a = shard.tri[fc*3], b = shard.tri[fc*3+1], d = shard.tri[fc*3+2];
             if (c->VZ[a] < NEAR || c->VZ[b] < NEAR || c->VZ[d] < NEAR) continue;
@@ -1834,9 +2259,12 @@ void scene_render(struct sim *s, struct frame *f)
         rest_rim = fmax(rest_rim, edge);
         rim = fmax(rim, edge * fmax(1, s->rings[r].scale));
     }
-    for (int k = 0; k < 150; ++k) {
-        const struct mote *m = &s->motes[k];
-        double radius = m->rho + 0.65;
+    size_t nmotes = sizeof(s->motes) / sizeof(s->motes[0]);
+    size_t nfragments = desktop ? s->desktop.nfragments : 0;
+    for (size_t k = 0; k < nmotes + nfragments; ++k) {
+        const struct fragment *piece = k < nmotes ? NULL : &s->desktop.fragments[k - nmotes];
+        const struct mote *m = piece ? &piece->orbit : &s->motes[k];
+        double radius = m->rho + 0.65, flare = 0;
         double outer = clampd((radius - rest_rim - 0.4) / 0.35, 0, 1);
         if (s->pitch_orbits) {
             /* Widen the vocal orbits without moving the inner motes or
@@ -1855,7 +2283,18 @@ void scene_render(struct sim *s, struct frame *f)
         } else {
             double ph = m->phi + time * m->w;
             double y = m->y + sin(time * 0.5 + m->tw) * 0.12;
-            project_frame(c, cos(ph) * m->rho, y, sin(ph) * m->rho, PJ);
+            double pos[3] = {cos(ph) * m->rho, y, sin(ph) * m->rho};
+            if (piece && s->time - piece->born < FRAGMENT_FLIGHT) {
+                double age = s->time - piece->born;
+                double outward = -expm1(-age * 3.5) / 3.5;
+                double catch_orbit = smooth01((age - 0.10) / (FRAGMENT_FLIGHT - 0.10));
+                for (int j = 0; j < 3; ++j) {
+                    double scatter = piece->impact[j] + piece->velocity[j] * outward;
+                    pos[j] = scatter + catch_orbit * (pos[j] - scatter);
+                }
+                flare = 0.95 * exp(-age * 5.2) * (1 - catch_orbit) * quiet;
+            }
+            project_frame(c, pos[0], pos[1], pos[2], PJ);
             if (PJ[2] < NEAR) continue;
         }
         int cx = (int)floor(PJ[0]), cy = (int)floor(PJ[1]);
@@ -1879,9 +2318,11 @@ void scene_render(struct sim *s, struct frame *f)
                 }
             }
         }
+        if (piece && f->mat[i] == M_POINT) va = fmax(va, f->va[i]);
         f->mat[i] = M_POINT;
-        f->va[i] = (float)va;
+        f->va[i] = (float)fmin(1, va + flare);
         f->vb[i] = 1;
+        if (flare > 0) f->emis[i] += (float)(flare * 0.9);
     }
 
     /* dust: points when slow, streaks along their motion when fast */
@@ -1921,18 +2362,24 @@ void scene_render(struct sim *s, struct frame *f)
         const struct bolt *b = &s->bolts[k];
         double env = bolt_env(b) * quiet;
         if (env < 0.02) continue;
+        int kind = b->gold ? K_GOLD : K_BOLT;
+        double travel = b->type == B_DISCHARGE ? fmin(1, b->age / SHATTER_TIME) : 1;
         for (int l = 0; l < b->nlines; ++l) {
             const struct line *ln = &b->lines[l];
-            double I = fmin(1, ln->intensity * env);
+            double I = fmin(1, ln->intensity * env), tip = (ln->n - 1) * travel;
             if (I < 0.03) continue;
             project_frame(c, ln->p[0], ln->p[1], ln->p[2], PJ);
-            for (int q = 1; q < ln->n; ++q) {
+            for (int q = 1; q < ln->n && q - 1 < tip; ++q) {
                 project_frame(c, ln->p[q*3], ln->p[q*3+1], ln->p[q*3+2], PJ2);
-                draw_line(c, PJ[0], PJ[1], PJ[2], PJ2[0], PJ2[1], PJ2[2], I, b->gold ? K_GOLD : K_BOLT, 0.05, ln->thick);
+                if (q > tip) {
+                    double t = tip - (q - 1);
+                    for (int j = 0; j < 3; ++j) PJ2[j] = (float)(PJ[j] + t * (PJ2[j] - PJ[j]));
+                }
+                draw_line(c, PJ[0], PJ[1], PJ[2], PJ2[0], PJ2[1], PJ2[2], I, kind, 0.05, ln->thick);
                 memcpy(PJ, PJ2, 3 * sizeof(float));
             }
         }
-        if (b->has_end) {
+        if (b->has_end && travel >= 1) {
             project_frame(c, b->end[0], b->end[1], b->end[2], PJ);
             int cx = (int)floor(PJ[0]), cy = (int)floor(PJ[1]);
             if (PJ[2] > NEAR && cx >= 0 && cy >= 0 && cx < cols && cy < rows) {

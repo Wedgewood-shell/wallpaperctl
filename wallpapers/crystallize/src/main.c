@@ -1,3 +1,4 @@
+#include "desktop.h"
 #include "graphics.h"
 #include "wallpaper_control.h"
 #ifdef CRYSTALLIZE_WITH_MUSIC
@@ -53,6 +54,7 @@ struct app {
     struct wl_list outputs;
     struct graphics gfx;
     struct sim *sim;
+    struct desktop *desktop;
     struct wallpaper_control control;
     double start, sim_clock;
     bool gfx_ready, failed;
@@ -204,7 +206,7 @@ static void announce(void *data, struct wl_registry *r, uint32_t id,
         if (!o->proxy) { free(o); a->failed = true; return; }
         wl_output_add_listener(o->proxy, &output_listener, o);
         wl_list_insert(a->outputs.prev, &o->link);
-    }
+    } else desktop_global(a->desktop, r, id, interface, version);
 }
 
 static void remove_global(void *data, struct wl_registry *r, uint32_t id)
@@ -215,6 +217,7 @@ static void remove_global(void *data, struct wl_registry *r, uint32_t id)
     wl_list_for_each(o, &a->outputs, link) {
         if (o->global_id == id) { drop_output(o); return; }
     }
+    desktop_global_remove(a->desktop, id);
 }
 
 static const struct wl_registry_listener registry_listener = {announce, remove_global};
@@ -343,13 +346,23 @@ static void set_active(struct app *a, bool active)
     a->active = active;
 }
 
+static bool any_active(const struct app *a)
+{
+    struct output *o;
+    wl_list_for_each(o, &a->outputs, link)
+        if (!o->closed && selected(a, o) && output_active(a, o)) return true;
+    return false;
+}
+
+static bool desktop_animate(const struct app *a)
+{
+    return !a->control.locked && any_active(a);
+}
+
 static bool service_outputs(struct app *a)
 {
     struct output *o;
-    bool any = false;
-    wl_list_for_each(o, &a->outputs, link)
-        if (!o->closed && selected(a, o) && output_active(a, o)) any = true;
-    set_active(a, any);
+    set_active(a, any_active(a));
     double elapsed = a->active ? now() - a->start : a->sim_clock;
     wl_list_for_each(o, &a->outputs, link) {
         if (o->closed) { drop_surface(o); continue; }
@@ -368,17 +381,22 @@ static bool service_outputs(struct app *a)
 static bool loop(struct app *a, int sigfd)
 {
     struct wl_display *d = a->display;
-    struct pollfd p[] = {{.fd = wl_display_get_fd(d)}, {.fd = sigfd, .events = POLLIN},
-                         {.fd = a->control.fd, .events = POLLIN}};
+    struct pollfd p[3 + DESKTOP_FDS] = {{.fd = wl_display_get_fd(d)}, {.fd = sigfd, .events = POLLIN},
+                                       {.fd = a->control.fd, .events = POLLIN}};
     for (;;) {
-        if (wl_display_dispatch_pending(d) < 0 || a->failed || !service_outputs(a)) return false;
+        if (wl_display_dispatch_pending(d) < 0 || a->failed) return false;
+        bool animate = desktop_animate(a);
+        if (a->active && !animate && !a->control.locked) sim_desktop_quiet(a->sim);
+        int timeout = desktop_tick(a->desktop, now(), animate);
+        if (!service_outputs(a)) return false;
+        desktop_poll(a->desktop, p + 3);
         if (wl_display_prepare_read(d) < 0) continue;
         p[0].events = POLLIN;
         if (wl_display_flush(d) < 0) {
             if (errno != EAGAIN) { wl_display_cancel_read(d); return false; }
             p[0].events |= POLLOUT;
         }
-        int n = poll(p, sizeof(p) / sizeof(p[0]), -1);
+        int n = poll(p, sizeof(p) / sizeof(p[0]), timeout);
         if (n < 0) {
             wl_display_cancel_read(d);
             if (errno == EINTR) continue;
@@ -407,10 +425,11 @@ static bool loop(struct app *a, int sigfd)
             struct output *o;
             wl_list_for_each(o, &a->outputs, link) o->redraw = true;
         }
+        desktop_dispatch(a->desktop, p + 3, now(), desktop_animate(a));
     }
 }
 
-static bool wallpaper(const char *screen, const struct settings *cfg, int control_fd)
+static bool wallpaper(const char *screen, const struct settings *cfg, int control_fd, bool react)
 {
     struct app *a = calloc(1, sizeof(*a));
     if (!a) return false;
@@ -440,6 +459,7 @@ static bool wallpaper(const char *screen, const struct settings *cfg, int contro
     }
     a->display = wl_display_connect(NULL);
     if (!a->display) { fprintf(stderr, "could not connect to Wayland\n"); goto done; }
+    if (react) a->desktop = desktop_connect(a->sim, getenv("NIRI_SOCKET"));
     a->registry = wl_display_get_registry(a->display);
     if (!a->registry) goto done;
     wl_registry_add_listener(a->registry, &registry_listener, a);
@@ -464,6 +484,7 @@ done:;
     struct output *o, *tmp;
     wl_list_for_each_safe(o, tmp, &a->outputs, link) drop_output(o);
     graphics_close(&a->gfx);
+    desktop_close(a->desktop);
     if (a->viewporter) wp_viewporter_destroy(a->viewporter);
     if (a->fractional) wp_fractional_scale_manager_v1_destroy(a->fractional);
     if (a->shell) {
@@ -484,7 +505,7 @@ done:;
 static void usage(FILE *stream, const char *name)
 {
     fprintf(stream,
-            "Usage: %s [--output NAME] [--accent RRGGBB] [--lock-mode]\n"
+            "Usage: %s [--output NAME] [--accent RRGGBB] [--lock-mode] [--no-desktop-reaction]\n"
             "       %s --preview FILE WIDTH HEIGHT SECONDS [--accent RRGGBB] [--lock-mode]\n",
             name, name);
 #ifdef CRYSTALLIZE_WITH_MUSIC
@@ -517,6 +538,7 @@ int main(int argc, char **argv)
     struct settings cfg;
     settings_default(&cfg);
     const char *screen = NULL, *preview = NULL;
+    bool react = true;
 #ifdef CRYSTALLIZE_WITH_MUSIC
     const char *music = NULL;
     int fps = 0;
@@ -526,6 +548,7 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--help") == 0) { usage(stdout, argv[0]); return 0; }
         if (strcmp(argv[i], "--lock-mode") == 0) { cfg.lock_mode = true; continue; }
+        if (strcmp(argv[i], "--no-desktop-reaction") == 0) { react = false; continue; }
         if (strcmp(argv[i], "--control-fd") == 0 && i + 1 < argc && control_fd < 0) {
             control_fd = dimension(argv[++i]);
             if (control_fd < 3) return 2;
@@ -570,5 +593,5 @@ int main(int argc, char **argv)
     }
 #endif
     if (preview) return graphics_preview(preview, w, h, t, &cfg) ? 0 : 1;
-    return wallpaper(screen, &cfg, control_fd) ? 0 : 1;
+    return wallpaper(screen, &cfg, control_fd, react) ? 0 : 1;
 }

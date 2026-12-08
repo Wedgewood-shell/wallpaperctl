@@ -462,6 +462,159 @@ static void uneven_frames_stay_finite(void)
     puts("uneven frames: the melody spring stays finite with 0.1 s steps");
 }
 
+static void desktop_reaction(void)
+{
+    struct settings cfg;
+    settings_default(&cfg);
+    sim_init(&a, &cfg, 29);
+    sim_desktop_start(&a);
+    for (int i = 0; i < 1200; ++i) {
+        sim_step(&a, 1.0 / 60);
+        assert(a.nbolts == 0);
+    }
+    float idle = fabsf(a.rings[0].velocity);
+    assert(a.phase < 3 && a.charge < 0.05f);
+    /* A single input event and its idle-notification tail do nothing. */
+    for (int i = 0; i < 60; ++i) {
+        a.desktop.input = i < 8 ? 1 : i < 23 ? 0.25f : 0;
+        sim_step(&a, 1.0 / 60);
+        assert(a.rings[0].velocity == idle && a.charge < 0.05f && a.nbolts == 0);
+    }
+    /* Repeated moderate input charges the scene, but not enough for arcs. */
+    for (int i = 0; i < 120; ++i) {
+        a.desktop.input = i % 15 < 8 ? 1 : 0.25f;
+        sim_step(&a, 1.0 / 60);
+        assert(!a.desktop.overloaded && a.nbolts == 0);
+    }
+    float slow = fabsf(a.rings[0].velocity), heat = a.charge;
+    a.desktop.input = 1;
+    for (int i = 0; i < 60; ++i) {
+        sim_step(&a, 1.0 / 60);
+        assert(!a.desktop.overloaded && a.nbolts == 0);
+    }
+    for (int i = 0; a.nbolts == 0 && i < 100; ++i) sim_step(&a, 1.0 / 60);
+    assert(slow > 2 * idle && fabsf(a.rings[0].velocity) > 2 * slow && a.charge > 2 * heat);
+    assert(a.desktop.overloaded && a.nbolts > 0);
+    for (int i = 0; i < a.nbolts; ++i) {
+        const struct bolt *arc = &a.bolts[i];
+        assert(arc->nlines == 2 && arc->has_end && arc->ring == NRINGS - 1);
+        assert(arc->vertex == 0 || arc->vertex == 13);
+        const float *start = arc->lines[0].p;
+        const float *end = start + 3 * (arc->lines[0].n - 1);
+        assert(hypot(hypot(end[0], end[1]), end[2]) > hypot(hypot(start[0], start[1]), start[2]) + 0.4);
+        for (int j = 0; j < 3; ++j) assert(end[j] == arc->end[j]);
+    }
+    struct frame f = {0};
+    assert(frame_layout(&f, 1600, 900, &cfg));
+    scene_render(&a, &f);
+    a.desktop.input = 0;
+    for (int i = 0; i < 500; ++i) sim_step(&a, 1.0 / 60);
+    assert(fabsf(a.rings[0].velocity) < 1.03f * idle);
+    assert(!a.desktop.overloaded && a.nbolts == 0);
+
+    sim_desktop_motion(&a, DESKTOP_WORKSPACES, 0.25, true);
+    sim_step(&a, 1.0 / 60);
+    assert(a.desktop.turn[DESKTOP_WORKSPACES].angle < -0.65);
+    sim_desktop_motion(&a, DESKTOP_WORKSPACES, -0.25, true);
+    for (int i = 0; i < 15; ++i) sim_step(&a, 1.0 / 60);
+    assert(fabs(a.desktop.turn[DESKTOP_WORKSPACES].angle) < 0.001);
+
+    for (int i = 1; i <= 30; ++i) sim_desktop_window(&a, i, true, false);
+    sim_desktop_window(&a, 31, true, true);
+    assert(a.desktop.count == 31 && a.desktop.windows[30].pending);
+    sim_step(&a, 1.0 / 60);
+    assert(a.nbolts == 1 && a.bolts[0].has_end && !a.desktop.windows[30].pending);
+    assert(a.shake > 1.25f);
+    for (int j = 0; j < 3; ++j)
+        assert(fabs(a.bolts[0].end[j] - a.desktop.windows[30].impact[j]) < 1e-6);
+    /* Closing a still-growing shard hits where it actually was drawn. */
+    sim_desktop_window(&a, 31, true, true);
+    sim_desktop_window(&a, 31, false, true);
+    assert(a.desktop.count == 30 && a.desktop.ndepartures == 1);
+    for (int j = 0; j < 3; ++j)
+        assert(fabs(a.bolts[0].end[j] - a.desktop.departures[0].impact[j]) < 1e-6);
+    sim_step(&a, 1.0 / 60);
+    assert(a.nbolts == 2 && a.bolts[1].has_end && a.desktop.nfragments == 0);
+    sim_step(&a, 1.0 / 60);
+    scene_render(&a, &f);  /* bolt in flight */
+    assert(a.desktop.ndepartures == 1 && a.desktop.nfragments == 0);
+    for (int i = 0; i < 6; ++i) sim_step(&a, 1.0 / 60);
+    assert(a.desktop.ndepartures == 0 && a.desktop.nfragments == 9);
+    for (int i = 0; i < 9; ++i)
+        for (int j = 0; j < 3; ++j)
+            assert(fabs(a.desktop.fragments[i].impact[j] - a.bolts[1].end[j]) < 1e-6);
+    scene_render(&a, &f);  /* fragments scatter and then stay as orbiting motes */
+    for (int i = 0; i < 150; ++i) sim_step(&a, 1.0 / 60);
+    scene_render(&a, &f);
+    assert(a.nbolts == 0 && a.desktop.nfragments == 9);
+
+    sim_desktop_window(&a, 17, false, true);
+    assert(a.desktop.ndepartures == 1);
+    sim_set_lock(&a, true);
+    double angle = a.desktop.turn[DESKTOP_COLUMNS].angle;
+    sim_desktop_motion(&a, DESKTOP_COLUMNS, -1, true);
+    sim_desktop_window(&a, 32, true, true);
+    sim_step(&a, 0.1);
+    assert(a.desktop.count == 30 && !a.desktop.windows[29].pending);
+    assert(a.desktop.turn[DESKTOP_COLUMNS].angle == angle);
+    assert(a.desktop.ndepartures == 0 && a.desktop.nfragments == 9 && a.nbolts == 0);
+    frame_free(&f);
+    sim_desktop_stop(&a);
+    puts("desktop reaction: input overload, strike birth and shatter, lock");
+}
+
+static void ring_half_turns(void)
+{
+    struct settings cfg;
+    settings_default(&cfg);
+    sim_init(&a, &cfg, 42);
+    sim_init(&b, &cfg, 42);
+    sim_desktop_start(&a);
+    sim_desktop_start(&b);  /* control: same idle ring rotation, no half-turn */
+    const double half = acos(-1);
+    struct ring_flip *flip = &a.desktop.flip[DESKTOP_COLUMNS];
+    sim_desktop_ring_flip(&a, DESKTOP_COLUMNS, FLIP_SHORTCUT, 0);
+    /* Isolate the gem's shortcut tween without speeding up the base rings. */
+    a.desktop.turn[DESKTOP_COLUMNS].target = -half;
+    sim_step(&a, 0.1);
+    sim_step(&b, 0.1);
+    assert(fabs(a.desktop.turn[DESKTOP_COLUMNS].angle) < half * 0.40);
+    assert(flip->progress < 0.15);
+    for (int i = 0; i < 60; ++i) {
+        double previous = flip->progress;
+        sim_step(&a, 1.0 / 60);
+        sim_step(&b, 1.0 / 60);
+        assert(flip->progress >= previous && flip->progress <= 1);  /* no rebound or overshoot */
+    }
+    for (int r = 0; r < NRINGS; ++r) {
+        assert(fabs(flip->angle[r]) == half);
+        for (int j = 1; j < 9; j += 3)  /* local Y normals reverse, leaving the same plane */
+            assert(fabs(a.ring_m[r][j] + b.ring_m[r][j]) < 1e-12);
+    }
+
+    flip = &a.desktop.flip[DESKTOP_WORKSPACES];
+    sim_desktop_ring_flip(&a, DESKTOP_WORKSPACES, FLIP_DRAG, 0.4);
+    double angles[NRINGS];
+    for (int r = 0; r < NRINGS; ++r) {
+        angles[r] = flip->angle[r];
+        assert(fabs(angles[r]) == half * 0.4);
+    }
+    for (int i = 0; i < 25; ++i) sim_step(&a, 0.02);
+    for (int r = 0; r < NRINGS; ++r) assert(flip->angle[r] == angles[r]);
+    sim_desktop_ring_flip(&a, DESKTOP_WORKSPACES, FLIP_DRAG, -0.4);
+    for (int r = 0; r < NRINGS; ++r) assert(flip->angle[r] == -angles[r]);
+    sim_desktop_ring_flip(&a, DESKTOP_WORKSPACES, FLIP_RELEASE, 0);
+    for (int i = 0; i < 25; ++i) sim_step(&a, 0.02);
+    for (int r = 0; r < NRINGS; ++r) assert(flip->angle[r] == 0);
+    sim_desktop_ring_flip(&a, DESKTOP_WORKSPACES, FLIP_DRAG, -0.8);
+    sim_desktop_ring_flip(&a, DESKTOP_WORKSPACES, FLIP_RELEASE, -1);
+    for (int i = 0; i < 25; ++i) sim_step(&a, 0.02);
+    for (int r = 0; r < NRINGS; ++r) assert(fabs(flip->angle[r]) == half);
+    sim_desktop_stop(&a);
+    sim_desktop_stop(&b);
+    puts("ring flips: local diameters, exact half-turns, held and cancelled swipes");
+}
+
 int main(void)
 {
     check_layout(1, 1);
@@ -482,6 +635,8 @@ int main(void)
     hypernova();
     lock_mode();
     uneven_frames_stay_finite();
+    desktop_reaction();
+    ring_half_turns();
     puts("scene tests passed");
     return 0;
 }
